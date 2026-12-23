@@ -16,12 +16,10 @@ else 0. Uses ACTUAL TRADING DAYS from price_history (not calendar days)
 for the horizon — counting calendar days would silently shrink the real
 window across weekends/holidays.
 
-A label can only be computed once the forward window has concluded;
-recent score_dates simply have no label yet. Re-running this later
-naturally fills them in as more real price history accumulates — no
-special "catch-up" logic needed, the LEFT JOIN in
-_fetch_score_dates_needing_labels() just keeps finding them as pending
-until then.
+A label can only be computed once the forward window has concluded.
+Recent score_dates may have only some returns available. When another
+return becomes available, rank it alongside the saved returns for the
+same date and horizon. A late arrival can change a peer's label too.
 """
 
 import os
@@ -133,6 +131,25 @@ def _forward_return_for_ticker(ticker_prices: Optional[pd.DataFrame], score_date
     return (end_price - start_price) / start_price * 100.0
 
 
+def _fetch_saved_peers(conn, horizon: int, score_dates: list[date]) -> pd.DataFrame:
+    """Read saved returns in bulk only for cohorts gaining new observations."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ticker, score_date, forward_return_pct, outperform_label
+            FROM training_labels
+            WHERE horizon_trading_days = %s AND score_date = ANY(%s)
+              AND forward_return_pct IS NOT NULL
+            """,
+            (horizon, score_dates),
+        )
+        rows = cur.fetchall()
+    peers = pd.DataFrame(rows, columns=["ticker", "score_date", "forward_return_pct", "previous_label"])
+    # Match the float dtype of newly computed returns, including for ties.
+    peers["forward_return_pct"] = peers["forward_return_pct"].astype(float)
+    return peers
+
+
 def compute_labels(conn, horizon: int = None) -> dict:
     """Computes and upserts training_labels for every (ticker, score_date)
     in factor_scores that doesn't already have one for this horizon.
@@ -164,13 +181,15 @@ def compute_labels(conn, horizon: int = None) -> dict:
     if computable.empty:
         return {"candidates": len(results_df), "labeled": 0, "not_yet_computable": not_yet_computable}
 
-    # Cross-sectional top-decile ranking WITHIN each score_date cohort —
-    # "outperform" is always relative to that week's peer group, never an
-    # absolute return threshold.
-    computable["percentile_rank"] = computable.groupby("score_date")["forward_return_pct"].rank(pct=True)
-    computable["outperform_label"] = (computable["percentile_rank"] >= TOP_DECILE_THRESHOLD).astype(int)
-
-    _upsert_training_labels(conn, computable, horizon)
+    # Rank against the whole week even if just one ticker was pending.
+    saved = _fetch_saved_peers(conn, horizon, computable["score_date"].unique().tolist())
+    # Keep saved peers first so a failed chunk leaves new rows pending
+    # until all corrections are written. A retry will rerank those dates.
+    cohort = pd.concat([saved, computable], ignore_index=True)
+    ranks = cohort.groupby("score_date")["forward_return_pct"].rank(pct=True)
+    cohort["outperform_label"] = (ranks >= TOP_DECILE_THRESHOLD).astype(int)
+    changed = cohort["previous_label"].isna() | cohort["previous_label"].ne(cohort["outperform_label"])
+    _upsert_training_labels(conn, cohort.loc[changed], horizon)
     return {"candidates": len(results_df), "labeled": len(computable), "not_yet_computable": not_yet_computable}
 
 
