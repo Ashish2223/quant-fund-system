@@ -1,5 +1,6 @@
 import unittest
 from datetime import date
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -78,10 +79,10 @@ class TestForwardReturnForTicker(unittest.TestCase):
 
 
 class TestComputeLabels(unittest.TestCase):
-    def _fake_conn_with_pending(self, pending_rows):
+    def _fake_conn_with_pending(self, pending_rows, saved_rows=()):
         conn = MagicMock()
         cursor = MagicMock()
-        cursor.fetchall.return_value = pending_rows
+        cursor.fetchall.side_effect = [pending_rows, saved_rows]
         conn.cursor.return_value.__enter__.return_value = cursor
         return conn, cursor
 
@@ -97,9 +98,7 @@ class TestComputeLabels(unittest.TestCase):
     def test_top_decile_label_is_relative_to_that_score_dates_cohort_not_global(
         self, mock_fetch_prices, mock_upsert
     ):
-        # 10 tickers, same score_date. Forward returns spread 1%..10% —
-        # with TOP_DECILE_THRESHOLD=0.90, only the single best performer
-        # (10%) should get outperform_label=1; the rest get 0.
+        # 10 tickers, same score_date. Forward returns spread 1%..10%.
         score_date = date(2026, 1, 1)
         pending_rows = [(f"T{i}", score_date) for i in range(10)]
         conn, cursor = self._fake_conn_with_pending(pending_rows)
@@ -122,6 +121,53 @@ class TestComputeLabels(unittest.TestCase):
         self.assertEqual(top_performer["outperform_label"], 1)
         worst_performer = upserted_df[upserted_df["ticker"] == "T0"].iloc[0]  # 1% return, the worst
         self.assertEqual(worst_performer["outperform_label"], 0)
+
+    @patch("src.scoring.compute_labels._upsert_training_labels")
+    @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
+    def test_late_loss_is_ranked_against_saved_peers(self, mock_prices, mock_upsert):
+        start, end = date(2025, 1, 2), date(2025, 1, 3)
+        saved = [(f"T{i}", start, Decimal(i), int(i == 8)) for i in range(1, 9)]
+        conn, cursor = self._fake_conn_with_pending([("LATE", start)], saved)
+        mock_prices.return_value = _price_series("LATE", [start, end], [100, 95])
+
+        summary = compute_labels.compute_labels(conn, horizon=1)
+
+        # A singleton gets rank 1.0 in isolation, but here it is last of nine.
+        writes = mock_upsert.call_args.args[1]
+        self.assertEqual(writes.set_index("ticker")["outperform_label"].to_dict(), {"LATE": 0})
+        self.assertEqual(summary, {"candidates": 1, "labeled": 1, "not_yet_computable": 0})
+        self.assertEqual(cursor.execute.call_args.args[1], (1, [start]))
+
+    @patch("src.scoring.compute_labels._upsert_training_labels")
+    @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
+    def test_late_winner_updates_previous_winner_first(self, mock_prices, mock_upsert):
+        start, end = date(2025, 1, 2), date(2025, 1, 3)
+        saved = [(f"T{i}", start, Decimal(i), int(i == 8)) for i in range(1, 9)]
+        conn, _ = self._fake_conn_with_pending([("LATE", start)], saved)
+        mock_prices.return_value = _price_series("LATE", [start, end], [100, 112])
+
+        summary = compute_labels.compute_labels(conn, horizon=1)
+
+        writes = mock_upsert.call_args.args[1]
+        self.assertEqual(list(zip(writes["ticker"], writes["outperform_label"])), [("T8", 0), ("LATE", 1)])
+        self.assertEqual(summary["labeled"], 1)
+
+    @patch("src.scoring.compute_labels._upsert_training_labels")
+    @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
+    def test_resumed_dates_rank_separately_and_preserve_average_tie_ranks(self, mock_prices, mock_upsert):
+        first, second, end = date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6)
+        saved = [("A", first, Decimal("10"), 1), ("B", second, Decimal("-5"), 1)]
+        conn, _ = self._fake_conn_with_pending([("C", first), ("C", second)], saved)
+        mock_prices.return_value = _price_series("C", [first, second, end], [100, 110, 110])
+
+        compute_labels.compute_labels(conn, horizon=1)
+
+        # C ties A at +10% (both rank 0.75), then beats B with a flat return.
+        writes = mock_upsert.call_args.args[1]
+        self.assertEqual(
+            writes.set_index(["ticker", "score_date"])["outperform_label"].to_dict(),
+            {("A", first): 0, ("C", first): 0, ("B", second): 0, ("C", second): 1},
+        )
 
     @patch("src.scoring.compute_labels._upsert_training_labels")
     @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
